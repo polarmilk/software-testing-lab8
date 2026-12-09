@@ -1,0 +1,14 @@
+# Build output and dependencies (recreated by Maven/npm, don't commit)
+target/
+node_modules/
+frontend/node/
+frontend/dist/
+frontend/coverage/
+frontend/test-results/
+
+# Test output
+end2end-tests/screenshots/
+
+# IDE files
+.idea/
+*.iml

@@ -53,6 +53,16 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Maven Central sometimes answers "429 Too Many Requests" to GitHub's shared
+  # runners. These settings make Maven wait and retry a download instead of
+  # failing the build straight away.
+  MAVEN_ARGS: >-
+    -B -ntp
+    -Daether.connector.http.retryHandler.count=5
+    -Daether.connector.http.retryHandler.interval=10000
+    -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+
 defaults:
   run:
     shell: bash               # bash with -e -o pipefail
@@ -80,11 +90,29 @@ jobs:
           cache-dependency-path: backend/pom.xml
 
       - name: Run unit tests (mvn test) and build the JaCoCo report
-        run: mvn -B -ntp test
+        run: |
+          # If Maven Central refuses a download (429 Too Many Requests), wait and
+          # try again, up to 3 times. Real test failures are never retried.
+          run_mvn() {
+            for attempt in 1 2 3; do
+              set +e
+              mvn "$@" 2>&1 | tee mvn.log
+              status=${PIPESTATUS[0]}
+              set -e
+              [ "$status" -eq 0 ] && return 0
+              if [ "$attempt" -lt 3 ] && grep -qE "status code: (429|50[0-9])|Could not transfer artifact" mvn.log; then
+                echo "::warning::Maven Central download failed (attempt $attempt of 3). Retrying in 60 seconds."
+                sleep 60
+              else
+                return "$status"
+              fi
+            done
+          }
+          run_mvn test
 
       - name: Annotate failing tests
         if: ${{ !cancelled() }}
-        uses: mikepenz/action-junit-report@v5
+        uses: mikepenz/action-junit-report@v6
         with:
           report_paths: backend/target/surefire-reports/TEST-*.xml
           check_name: Backend unit test report
@@ -95,7 +123,7 @@ jobs:
 
       - name: Upload test results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: backend-unit-results
           path: backend/target/surefire-reports/
@@ -103,14 +131,14 @@ jobs:
 
       - name: Upload JaCoCo coverage report (open index.html)
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: backend-coverage-report
           path: backend/target/site/jacoco/
           if-no-files-found: ignore
 
       - name: Hand compiled classes + coverage data to the coverage gate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: backend-coverage-data
           path: |
@@ -143,7 +171,7 @@ jobs:
           cache: maven
           cache-dependency-path: backend/pom.xml
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: backend-coverage-data
           path: backend/target
@@ -152,10 +180,28 @@ jobs:
         run: |
           # jacoco:check silently "passes" when there is no data, so guard that.
           test -f target/jacoco.exec || { echo "::error::No JaCoCo data (target/jacoco.exec) was produced"; exit 1; }
+          # If Maven Central refuses a download (429 Too Many Requests), wait and
+          # try again, up to 3 times. Real test failures are never retried.
+          run_mvn() {
+            for attempt in 1 2 3; do
+              set +e
+              mvn "$@" 2>&1 | tee mvn.log
+              status=${PIPESTATUS[0]}
+              set -e
+              [ "$status" -eq 0 ] && return 0
+              if [ "$attempt" -lt 3 ] && grep -qE "status code: (429|50[0-9])|Could not transfer artifact" mvn.log; then
+                echo "::warning::Maven Central download failed (attempt $attempt of 3). Retrying in 60 seconds."
+                sleep 60
+              else
+                return "$status"
+              fi
+            done
+          }
           set +e
-          mvn -B -ntp jacoco:check@check-line-coverage | tee gate.log
-          status=${PIPESTATUS[0]}
+          run_mvn jacoco:check@check-line-coverage
+          status=$?
           set -e
+          cp mvn.log gate.log
           if [ "$status" -ne 0 ]; then
             violation=$(grep -o 'Rule violated.*' gate.log | head -1)
             echo "::error title=Coverage below threshold::${violation:-JaCoCo check failed, see log}"
@@ -197,7 +243,7 @@ jobs:
 
       - name: Annotate failing tests
         if: ${{ !cancelled() }}
-        uses: mikepenz/action-junit-report@v5
+        uses: mikepenz/action-junit-report@v6
         with:
           report_paths: frontend/test-results/junit.xml
           check_name: Frontend unit test report
@@ -208,7 +254,7 @@ jobs:
 
       - name: Upload test results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: frontend-unit-results
           path: frontend/test-results/
@@ -216,7 +262,7 @@ jobs:
 
       - name: Upload coverage report (open index.html)
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: frontend-coverage-report
           path: frontend/coverage/
@@ -240,8 +286,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build containers
-        run: docker compose --profile testing build
+      - name: Build containers (retries if a download is refused)
+        run: |
+          for attempt in 1 2 3; do
+            docker compose --profile testing build && exit 0
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Container build failed (attempt $attempt of 3). Retrying in 60 seconds."
+              sleep 60
+            fi
+          done
+          exit 1
 
       - name: Start backend and frontend
         run: docker compose up -d backend frontend
@@ -272,7 +326,7 @@ jobs:
 
       - name: Annotate failing tests
         if: ${{ !cancelled() }}
-        uses: mikepenz/action-junit-report@v5
+        uses: mikepenz/action-junit-report@v6
         with:
           report_paths: e2e-results/TEST-*.xml
           check_name: End-to-end test report
@@ -283,7 +337,7 @@ jobs:
 
       - name: Upload test results and container logs
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: e2e-results
           path: e2e-results/
@@ -291,7 +345,7 @@ jobs:
 
       - name: Upload Selenium screenshots
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: e2e-screenshots
           path: end2end-tests/screenshots/
@@ -313,7 +367,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: results
 

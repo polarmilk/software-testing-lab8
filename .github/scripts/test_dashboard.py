@@ -155,6 +155,11 @@ def main():
         passed = t["tests"] - t["failed"] - t["skipped"]
         return str(passed), str(t["failed"]), str(t["skipped"]), f"{t['time']:.1f}s"
 
+    def build_note(key, t):
+        if results[key] == "failure" and not t:
+            return "Build failed before any tests ran (e.g. a compile or startup error). Open this job's log."
+        return ""
+
     def e2e_note():
         if results["e2e"] != "skipped":
             return ""
@@ -172,10 +177,10 @@ def main():
     w("| Stage | Status | ✅ Passed | ❌ Failed | ⏭️ Skipped | Time | Notes |")
     w("|---|---|---:|---:|---:|---:|---|")
     rows = [
-        ("1 · Backend unit tests (JUnit/Mockito)", "backend", backend, ""),
+        ("1 · Backend unit tests (JUnit/Mockito)", "backend", backend, build_note("backend", backend)),
         ("2 · Backend coverage gate (JaCoCo)", "coverage", None, cov_note),
-        ("3 · Frontend unit tests (Vitest)", "frontend", frontend, ""),
-        ("4 · End-to-end UI tests (Selenium)", "e2e", e2e, e2e_note()),
+        ("3 · Frontend unit tests (Vitest)", "frontend", frontend, build_note("frontend", frontend)),
+        ("4 · End-to-end UI tests (Selenium)", "e2e", e2e, e2e_note() or build_note("e2e", e2e)),
     ]
     for name, key, t, note in rows:
         r = results[key]
