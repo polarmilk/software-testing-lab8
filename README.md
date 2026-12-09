@@ -2,6 +2,8 @@
 
 This repo automates the existing StudentRegDemo tests with **GitHub Actions**. The pipeline is defined in `.github/workflows/workflow.yml`, and `.github/scripts/test_dashboard.py` builds the results dashboard. No application or test code was changed.
 
+GitHub Actions was chosen because it runs on GitHub's own servers, right where the code lives. There's no build server to install or maintain, every run and its results are visible to anyone on the repo's **Actions** tab, and GitHub's machines already include Docker, which the Selenium tests need. It also has built-in features for displaying results (run summaries, pass/fail checks on commits and pull requests, and downloadable reports), so no separate reporting tool was needed.
+
 ## 1. Pipeline
 
 ```mermaid
@@ -105,3 +107,43 @@ Each run also has downloadable artifacts at the bottom of its page:
 | `e2e-screenshots` | What the browser showed during the Selenium tests, including at failure |
 | `e2e-results` | E2E test results and backend/frontend container logs |
 | `backend-unit-results`, `frontend-unit-results` | Raw JUnit XML |
+
+## 5. Results and conclusion
+
+The latest full run on `main` (push, all stages) passed:
+
+| Stage | Result |
+|---|---|
+| Backend unit tests | 16 passed, 0 failed |
+| Coverage gate | Passed: 34.1% branch coverage (minimum 30%) |
+| Frontend unit tests | 24 passed, 0 failed |
+| End-to-end UI tests | 2 passed, 0 failed |
+| API tests | Not in project |
+
+### What the results show
+
+- All existing tests pass automatically, with no manual steps, from a clean machine. Each stage runs in a fresh environment, so a pass means the project builds and runs from the repo alone, not just on one developer's computer.
+- Backend branch coverage is 34%, well below the 80% the project originally targeted. The existing unit tests target the controllers, the exception handler and validation, and many decision paths in the code are never exercised. The dashboard's list of least-covered classes shows where new tests would help most.
+- The end-to-end suite is small (2 tests, both on page loading and accessibility), so a passing E2E stage confirms the app starts and the main pages render, but not that every user workflow works.
+
+### Problems found while building the pipeline
+
+Getting the pipeline to run on a clean machine exposed several issues that never showed up when running the tests by hand:
+
+- **Maven Central rate limiting.** The first backend run failed before compiling with "429 Too Many Requests", because GitHub's shared servers download heavily from Maven Central. The pipeline now waits and retries refused downloads instead of failing.
+- **A committed `node_modules` folder.** The frontend container crashed with `vite: Permission denied`, because a Windows copy of `node_modules` in the repo was copied over the container's Linux install. A `frontend/.dockerignore` now keeps it out of the image.
+- **File permissions on screenshots.** The Selenium container saves screenshots as the root user, which blocked uploading them. The pipeline now hands the files to the normal user before uploading.
+- **The original 80% coverage threshold** failed every run, which led to the 30% ratchet described in section 1.
+
+Each of these would have broken the build for any new developer or server, so finding them is itself a result of automating the tests.
+
+### Limitations and next steps
+
+- Add API tests (a Postman collection run with Newman, or RestAssured) as a stage between the unit and E2E tests.
+- Add backend unit tests for the least-covered classes and raise the coverage minimum step by step toward the original 80%.
+- Add more Selenium tests covering full workflows, such as registering a student and enrolling them in a course.
+- Cache the Docker builds between runs to shorten the E2E stage, currently the slowest part of the pipeline.
+
+### Conclusion
+
+The pipeline automates every test level the project contains: backend unit tests, a coverage threshold, frontend unit tests and Selenium end-to-end tests. Each runs at a cadence matched to its cost. The fast tests run on every push, and the slow end-to-end tests run before merges and nightly. Results appear on one dashboard that shows pass/fail at a glance and names any failing test with its error. The main weakness is in the tests themselves rather than the automation: low coverage and few end-to-end tests. Because the pipeline is in place, improving those now only means adding tests, and every future change will be checked automatically.
