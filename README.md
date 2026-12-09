@@ -43,9 +43,9 @@ Running on GitHub needs nothing installed. To run locally you need:
 JaCoCo, JUnit, Mockito and Selenium are downloaded by Maven, Vitest by `npm ci`, and Chrome runs inside the E2E container, so none of these need a separate install.
 
 ### Run the pipeline on GitHub
-1. Push this repo to GitHub. On a fork, open the **Actions** tab and click **"I understand my workflows, go ahead and enable them."**
-2. The pipeline then runs automatically (see Cadence below). To run every stage manually: **Actions → Test Pipeline → Run workflow → Run workflow**.
-3. Click a run to see its results.
+1. To see past runs, open this repo's **Actions** tab and click any run to see its results.
+2. To run it yourself, fork this repo, open the fork's **Actions** tab, and click **"I understand my workflows, go ahead and enable them."** (GitHub turns workflows off on new forks.)
+3. The pipeline then runs automatically on every push (see Cadence below). To run every stage manually: **Actions → Test Pipeline → Run workflow → Run workflow**.
 
 ### Run the app locally
 Requires Docker or Podman with Compose. From the project root:
@@ -65,12 +65,12 @@ docker compose --profile testing up --build end2end-tests  # Selenium tests
 
 | Trigger | Unit tests + coverage | E2E (Selenium) |
 |---|:---:|:---:|
-| Push to any branch | ✅ | — |
-| Pull request into `main`/`master` | ✅ | ✅ |
-| Push to the default branch (after a merge) | ✅ | ✅ |
-| Nightly, 2:00 AM Central | ✅ | ✅ |
-| Manual (**Run workflow**) | ✅ | ✅ (optional) |
-| Commits that only change `*.md` files | — | — |
+| Push to any branch | Yes | No |
+| Pull request into `main`/`master` | Yes | Yes |
+| Push to the default branch (after a merge) | Yes | Yes |
+| Nightly, 2:00 AM Central | Yes | Yes |
+| Manual (**Run workflow**) | Yes | Optional |
+| Commits that only change `*.md` files | No | No |
 
 The goal is to run the tests as thoroughly as possible without making developers wait on slow tests for every commit.
 
@@ -83,14 +83,13 @@ The goal is to run the tests as thoroughly as possible without making developers
 
 ## 4. Reading the results
 
-Pass or fail is visible in three places without opening anything:
-- The badge at the top of this README is green *passing* or red *failing* for the latest run.
+Pass or fail is visible in two places without opening a log:
 - Every commit and pull request shows a checkmark, with one check per stage.
 - The run graph shows each stage as a box. Red means failed, grey means skipped.
 
 The dashboard at the top of every run page shows:
-1. A headline: **✅ All tests passed** or **❌ Pipeline failed: N stage(s) need attention**.
-2. A stage table with ✅/❌/⏭️ status, number of tests passed, failed, and skipped, and time per stage. Skipped stages say why (e.g. *"Skipped because unit tests failed"*).
+1. A headline: **All tests passed** or **Pipeline failed: N stage(s) need attention**.
+2. A stage table with each stage's status (Passed, Failed, or Not run), number of tests passed, failed, and skipped, and time per stage. Skipped stages say why (e.g. *"Skipped because unit tests failed"*).
 3. A **failing tests table**: test name, class/file, and the error message (e.g. `Status expected:<400> but was:<201>`), with expandable stack traces.
 4. **Coverage** for the backend (with the 80% threshold and the least-covered classes) and the frontend.
 
