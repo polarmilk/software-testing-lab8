@@ -1,0 +1,9 @@
+# Don't copy locally installed packages into the image. The Dockerfile runs
+# "npm install" inside the container, and copying a node_modules folder from
+# another computer (e.g. Windows) over it breaks the Linux install
+# ("vite: Permission denied").
+node_modules
+node
+dist
+coverage
+test-results
