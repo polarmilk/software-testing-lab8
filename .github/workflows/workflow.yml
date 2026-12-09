@@ -1,0 +1,328 @@
+# =============================================================================
+#  StudentRegDemo – Automated Testing Pipeline (Lab 8)
+#
+#  Stages
+#    1. Backend unit tests ....... JUnit 5 + Mockito          (every push)
+#    2. Backend coverage gate .... JaCoCo check from pom.xml  (every push)
+#    3. Frontend unit tests ...... Vitest + v8 coverage       (every push)
+#    4. End-to-end UI tests ...... Selenium in Docker Compose (PRs, default
+#                                  branch, nightly, manual)
+#    5. Test dashboard ........... one summary page for the whole run
+#
+#  Cadence (see README "Cadence" for the reasoning)
+#    push to a feature branch -> stages 1-3 (fast feedback, about 2-3 minutes)
+#    pull request / push to the default branch -> all stages (merge gate)
+#    nightly at 2:00 AM Central -> all stages (catches drift in Chrome,
+#                                  Docker base images and dependencies)
+#    manual "Run workflow" button -> all stages (E2E optional)
+# =============================================================================
+
+name: Test Pipeline
+run-name: >-
+  ${{ github.event_name == 'schedule' && 'Nightly full test run'
+   || github.event_name == 'workflow_dispatch' && format('Manual run by {0}', github.actor)
+   || github.event_name == 'pull_request' && format('PR #{0}: {1}', github.event.pull_request.number, github.event.pull_request.title)
+   || format('{0} pushed to {1}', github.actor, github.ref_name) }}
+
+on:
+  push:
+    paths-ignore:            # Documentation-only commits don't need a test run
+      - '**/*.md'
+      - '.idea/**'
+  pull_request:
+    branches: [ main, master ]
+    paths-ignore:
+      - '**/*.md'
+      - '.idea/**'
+  schedule:
+    - cron: '0 8 * * *'      # 08:00 UTC = 2:00 AM US Central (CST)
+  workflow_dispatch:
+    inputs:
+      run_e2e:
+        description: 'Run the Selenium end-to-end stage'
+        type: boolean
+        default: true
+
+# A newer push to the same branch or PR cancels the older, now-outdated run,
+# so developers only wait on the commit they care about. Runs on the default
+# branch are never cancelled, so its history stays complete.
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_name != github.event.repository.default_branch }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash               # bash with -e -o pipefail
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Backend unit tests (JUnit + Mockito). JaCoCo's agent records coverage
+  #    while they run, and its report is written in the same Maven "test" phase.
+  # ---------------------------------------------------------------------------
+  backend-unit:
+    name: "1 · Backend unit tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+
+      - name: Run unit tests (mvn test) and build the JaCoCo report
+        run: mvn -B -ntp test
+
+      - name: Annotate failing tests
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: backend/target/surefire-reports/TEST-*.xml
+          check_name: Backend unit test report
+          annotate_only: true
+          detailed_summary: true
+          include_passed: false
+          require_tests: true
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-results
+          path: backend/target/surefire-reports/
+          if-no-files-found: ignore
+
+      - name: Upload JaCoCo coverage report (open index.html)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage-report
+          path: backend/target/site/jacoco/
+          if-no-files-found: ignore
+
+      - name: Hand compiled classes + coverage data to the coverage gate
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage-data
+          path: |
+            backend/target/classes/
+            backend/target/jacoco.exec
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 2. Coverage gate. Kept in its own job so that "the tests failed" and
+  #    "the tests passed but coverage is too low" show up as two different red
+  #    boxes. The threshold lives in backend/pom.xml (execution
+  #    "check-line-coverage"), so the pipeline and a local "mvn verify" always
+  #    agree.
+  # ---------------------------------------------------------------------------
+  coverage-gate:
+    name: "2 · Backend coverage gate (JaCoCo)"
+    needs: backend-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-coverage-data
+          path: backend/target
+
+      - name: Check coverage against the threshold in pom.xml
+        run: |
+          # jacoco:check silently "passes" when there is no data, so guard that.
+          test -f target/jacoco.exec || { echo "::error::No JaCoCo data (target/jacoco.exec) was produced"; exit 1; }
+          set +e
+          mvn -B -ntp jacoco:check@check-line-coverage | tee gate.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            violation=$(grep -o 'Rule violated.*' gate.log | head -1)
+            echo "::error title=Coverage below threshold::${violation:-JaCoCo check failed, see log}"
+            echo "### ❌ Coverage gate failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "${violation:-JaCoCo check failed, see the job log.}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ✅ Coverage gate passed" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+  # ---------------------------------------------------------------------------
+  # 3. Frontend unit tests (Vitest + React Testing Library, v8 coverage)
+  # ---------------------------------------------------------------------------
+  frontend-unit:
+    name: "3 · Frontend unit tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Vitest with coverage
+        run: >-
+          npx vitest run
+          --reporter=default --reporter=junit --outputFile.junit=test-results/junit.xml
+          --coverage
+          --coverage.reporter=text --coverage.reporter=html --coverage.reporter=json-summary
+
+      - name: Annotate failing tests
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: frontend/test-results/junit.xml
+          check_name: Frontend unit test report
+          annotate_only: true
+          detailed_summary: true
+          include_passed: false
+          require_tests: true
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-unit-results
+          path: frontend/test-results/
+          if-no-files-found: ignore
+
+      - name: Upload coverage report (open index.html)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage-report
+          path: frontend/coverage/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # 4. End-to-end UI tests with Selenium, run with the project's own Docker
+  #    Compose setup (backend + Vite frontend + headless Chrome test container).
+  #    Only runs when the unit stages passed, and only for full-run triggers.
+  # ---------------------------------------------------------------------------
+  e2e:
+    name: "4 · End-to-end UI tests (Selenium)"
+    needs: [ backend-unit, frontend-unit ]
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_e2e) ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build containers
+        run: docker compose --profile testing build
+
+      - name: Start backend and frontend
+        run: docker compose up -d backend frontend
+
+      - name: Wait until both servers answer
+        run: |
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8080/api/students > /dev/null &&
+               curl -sf http://localhost:5173/ > /dev/null; then
+              echo "Backend and frontend are up after $((i * 2)) seconds"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Backend or frontend did not start within 120 seconds"
+          docker compose logs
+          exit 1
+
+      - name: Run Selenium tests
+        run: docker compose --profile testing run -T --name e2e-run end2end-tests
+
+      - name: Copy test reports out of the test container
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p e2e-results
+          docker cp e2e-run:/tests/target/surefire-reports/. e2e-results/ || echo "No reports were produced"
+          docker compose logs --no-color > e2e-results/container-logs.txt || true
+
+      - name: Annotate failing tests
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: e2e-results/TEST-*.xml
+          check_name: End-to-end test report
+          annotate_only: true
+          detailed_summary: true
+          include_passed: false
+          require_tests: true
+
+      - name: Upload test results and container logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results
+          path: e2e-results/
+          if-no-files-found: ignore
+
+      - name: Upload Selenium screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: end2end-tests/screenshots/
+          if-no-files-found: ignore
+
+      - name: Shut down containers
+        if: always()
+        run: docker compose --profile testing down -v
+
+  # ---------------------------------------------------------------------------
+  # 5. Dashboard: one table for the whole run, at the top of the run page.
+  # ---------------------------------------------------------------------------
+  dashboard:
+    name: "5 · Test dashboard"
+    needs: [ backend-unit, coverage-gate, frontend-unit, e2e ]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+
+      - name: Build the dashboard
+        env:
+          BACKEND_RESULT:  ${{ needs.backend-unit.result }}
+          COVERAGE_RESULT: ${{ needs.coverage-gate.result }}
+          FRONTEND_RESULT: ${{ needs.frontend-unit.result }}
+          E2E_RESULT:      ${{ needs.e2e.result }}
+          DEFAULT_BRANCH:  ${{ github.event.repository.default_branch }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/test_dashboard.py results backend/pom.xml >> "$GITHUB_STEP_SUMMARY"

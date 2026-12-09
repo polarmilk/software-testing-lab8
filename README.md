@@ -1,0 +1,106 @@
+# StudentRegDemo: Automated Testing Pipeline (Lab 8)
+
+This repo automates the existing StudentRegDemo tests with **GitHub Actions**. The pipeline is defined in `.github/workflows/workflow.yml`, and `.github/scripts/test_dashboard.py` builds the results dashboard. No application or test code was changed.
+
+## 1. Pipeline
+
+```mermaid
+flowchart LR
+    T([push / PR / nightly / manual]) --> B[1 · Backend unit tests]
+    T --> F[3 · Frontend unit tests]
+    B --> C[2 · Coverage gate]
+    B --> E[4 · E2E Selenium tests]
+    F --> E
+    B & C & F & E --> D[5 · Test dashboard]
+```
+
+| # | Stage | Tool | Fails when |
+|---|---|---|---|
+| 1 | Backend unit tests | Maven, JUnit 5, Mockito | Any backend test fails |
+| 2 | Coverage gate | JaCoCo (rule in `backend/pom.xml`) | Branch coverage is below **80%** |
+| 3 | Frontend unit tests | Vitest + v8 coverage | Any frontend test fails |
+| 4 | End-to-end UI tests | Selenium, headless Chrome, Docker Compose | The app doesn't start, or any UI test fails |
+| 5 | Test dashboard | Python script | Never; it only reports |
+
+- Stages 1 and 3 run **in parallel** for speed.
+- Stage 4 runs only after both unit stages pass. There's no point waiting on slow browser tests when the build is already broken.
+- Coverage is a **separate stage**, so "a test failed" and "coverage is too low" show up as different failures. A coverage failure doesn't stop the E2E tests from running.
+- The E2E stage uses the project's `docker-compose.yml` as-is. It waits until the backend and frontend actually respond before starting Selenium, then saves test reports, screenshots, and container logs.
+
+The project has no API tests, and the instructor clarified that no new tests were to be written, only the existing ones automated. The dashboard lists API tests as *"Not in project."*
+
+## 2. Setup and running
+
+### Requirements
+
+Running on GitHub needs nothing installed. To run locally you need:
+- JDK 25
+- Maven 3.9+
+- Node.js 20.19+ and npm
+- Docker or Podman, with Compose
+- Python 3 (optional, only to run the dashboard script locally)
+
+JaCoCo, JUnit, Mockito and Selenium are downloaded by Maven, Vitest by `npm ci`, and Chrome runs inside the E2E container, so none of these need a separate install.
+
+### Run the pipeline on GitHub
+1. Push this repo to GitHub. On a fork, open the **Actions** tab and click **"I understand my workflows, go ahead and enable them."**
+2. The pipeline then runs automatically (see Cadence below). To run every stage manually: **Actions → Test Pipeline → Run workflow → Run workflow**.
+3. Click a run to see its results.
+
+### Run the app locally
+Requires Docker or Podman with Compose. From the project root:
+```bash
+docker compose up -d        # frontend: http://localhost:5173, API: http://localhost:8080/api
+```
+
+### Run the tests locally
+```bash
+# each command from the project root
+(cd backend && mvn verify)                               # unit tests + JaCoCo check (JDK 25, Maven)
+(cd frontend && npm ci && npx vitest run --coverage)     # frontend tests (Node 20.19+)
+docker compose --profile testing up --build end2end-tests  # Selenium tests
+```
+
+## 3. Cadence
+
+| Trigger | Unit tests + coverage | E2E (Selenium) |
+|---|:---:|:---:|
+| Push to any branch | ✅ | — |
+| Pull request into `main`/`master` | ✅ | ✅ |
+| Push to the default branch (after a merge) | ✅ | ✅ |
+| Nightly, 2:00 AM Central | ✅ | ✅ |
+| Manual (**Run workflow**) | ✅ | ✅ (optional) |
+| Commits that only change `*.md` files | — | — |
+
+The goal is to run the tests as thoroughly as possible without making developers wait on slow tests for every commit.
+
+- **Unit tests and coverage run on every push.** They're fast (a few minutes) and reliable, and they catch most mistakes while the change is still fresh in the developer's mind.
+- **E2E tests run on pull requests and merges, not on every push.** They're the slowest stage (building containers and driving a real browser) and the most likely to fail for environmental reasons. Running them before code reaches the shared branch guarantees nothing merges without the full suite passing, without slowing down work-in-progress commits.
+- **The nightly run catches breakage nobody committed.** The E2E setup installs the latest Chrome and uses floating Docker image tags, so a dependency update can break the build with no code change. The nightly run catches that within a day, outside working hours.
+- **Manual runs** let a developer get full results on any branch before opening a PR.
+- **Doc-only commits are skipped**, since they can't break a test.
+- **A newer push cancels the older run** on the same branch, so developers only wait on their latest commit.
+
+## 4. Reading the results
+
+Pass or fail is visible in three places without opening anything:
+- The badge at the top of this README is green *passing* or red *failing* for the latest run.
+- Every commit and pull request shows a checkmark, with one check per stage.
+- The run graph shows each stage as a box. Red means failed, grey means skipped.
+
+The dashboard at the top of every run page shows:
+1. A headline: **✅ All tests passed** or **❌ Pipeline failed: N stage(s) need attention**.
+2. A stage table with ✅/❌/⏭️ status, number of tests passed, failed, and skipped, and time per stage. Skipped stages say why (e.g. *"Skipped because unit tests failed"*).
+3. A **failing tests table**: test name, class/file, and the error message (e.g. `Status expected:<400> but was:<201>`), with expandable stack traces.
+4. **Coverage** for the backend (with the 80% threshold and the least-covered classes) and the frontend.
+
+To find a failing test, open the red run. The dashboard's failing tests table names the test and its error. The **Annotations** list links straight to the test's source file.
+
+Each run also has downloadable artifacts at the bottom of its page:
+
+| Artifact | Contents |
+|---|---|
+| `backend-coverage-report`, `frontend-coverage-report` | HTML coverage reports (open `index.html`) |
+| `e2e-screenshots` | What the browser showed during the Selenium tests, including at failure |
+| `e2e-results` | E2E test results and backend/frontend container logs |
+| `backend-unit-results`, `frontend-unit-results` | Raw JUnit XML |
